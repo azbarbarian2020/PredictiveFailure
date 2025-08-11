@@ -1,0 +1,858 @@
+
+# SECTION 1: IMPORTS AND INITIALIZATION
+
+import streamlit as st
+import snowflake.snowpark.context
+from datetime import datetime, timedelta, date, time
+import time as time_module
+import pandas as pd
+import numpy as np
+import random
+import json
+import uuid
+
+# SESSION STATE INITIALIZATION
+
+def initialize_session_state():
+    """Initialize all session state variables with proper defaults"""
+    defaults = {
+        'running': False,
+        'total_rows_generated': 0,
+        'current_session_rows': 0,
+        'last_batch_time': time_module.time(),
+        'current_timestamp': datetime.now(),
+        'truck_custom_ranges': {},
+        'latest_data': None,
+        'config': {
+            'database': 'HACKATHON',
+            'schema': 'TELEMATICS', 
+            'table': 'TELEMETRY_DATA',
+            'num_trucks': 1,
+            'write_frequency': 5,
+            'timestamp_mode': 'Current'
+        },
+        'measures': [
+            {
+                'id': str(uuid.uuid4()),
+                'name': 'EXHAUST_GAS_TEMP',
+                'nom_low': 290.0,
+                'nom_high': 400.0,
+                'unit': '°C',
+                'data_type': 'DOUBLE'
+            },
+            {
+                'id': str(uuid.uuid4()),
+                'name': 'OIL_PRESSURE', 
+                'nom_low': 275.0,
+                'nom_high': 480.0,
+                'unit': 'kPa',
+                'data_type': 'DOUBLE'
+            },
+            {
+                'id': str(uuid.uuid4()),
+                'name': 'BOOST_PRESSURE',
+                'nom_low': 100.0,
+                'nom_high': 205.0,
+                'unit': 'kPa', 
+                'data_type': 'DOUBLE'
+            },
+            {
+                'id': str(uuid.uuid4()),
+                'name': 'OIL_CONTAMINATION',
+                'nom_low': 0.0,
+                'nom_high': 25.0,
+                'unit': 'ppm',
+                'data_type': 'INTEGER'
+            },
+            {
+                'id': str(uuid.uuid4()),
+                'name': 'ENGINE_BOOST_RATIO',
+                'nom_low': 0.85,
+                'nom_high': 1.15,
+                'unit': 'ratio',
+                'data_type': 'DOUBLE'
+            }
+        ],
+        'saved_configurations': {}
+    }
+    
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+# DATABAASE DISCOVERY FUNCTIONS
+
+def get_databases(session):
+    """Get list of available databases"""
+    try:
+        result = session.sql("SHOW DATABASES").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.warning(f"Could not fetch databases: {str(e)}")
+        return []
+
+def get_schemas(session, database):
+    """Get list of schemas in a database"""
+    try:
+        result = session.sql(f"SHOW SCHEMAS IN DATABASE {database}").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.warning(f"Could not fetch schemas from {database}: {str(e)}")
+        return []
+
+def get_tables(session, database, schema):
+    """Get list of tables in a schema"""
+    try:
+        result = session.sql(f"SHOW TABLES IN {database}.{schema}").collect()
+        return [row['name'] for row in result]
+    except Exception as e:
+        st.warning(f"Could not fetch tables from {database}.{schema}: {str(e)}")
+        return []
+
+# CONFIGURATION SAVE/LOAD FUNCTIONS
+
+def save_configurations_to_storage():
+    """Save configurations to Snowflake database table"""
+    try:
+        session = snowflake.snowpark.context.get_active_session()
+        database = st.session_state['config']['database']
+        schema = st.session_state['config']['schema']
+        
+        # Create config table if needed
+        config_table = f"{database}.{schema}.TELEMETRY_CONFIGS"
+        create_sql = f"""
+        CREATE TABLE IF NOT EXISTS {config_table} (
+            CONFIG_NAME VARCHAR(255) PRIMARY KEY,
+            CONFIG_DATA VARIANT,
+            DESCRIPTION VARCHAR(1000),
+            CREATED_TIMESTAMP TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+            UPDATED_TIMESTAMP TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+        )
+        """
+        session.sql(create_sql).collect()
+        
+        # Save configurations
+        success_count = 0
+        for config_name, config_data in st.session_state.saved_configurations.items():
+            try:
+                config_json = json.dumps(config_data, default=str)
+                description = config_data.get('description', '')
+                
+                merge_sql = f"""
+                MERGE INTO {config_table} AS TARGET
+                USING (SELECT ? AS CONFIG_NAME, PARSE_JSON(?) AS CONFIG_DATA, ? AS DESCRIPTION) AS SOURCE
+                ON TARGET.CONFIG_NAME = SOURCE.CONFIG_NAME
+                WHEN MATCHED THEN 
+                    UPDATE SET CONFIG_DATA = SOURCE.CONFIG_DATA, DESCRIPTION = SOURCE.DESCRIPTION, UPDATED_TIMESTAMP = CURRENT_TIMESTAMP()
+                WHEN NOT MATCHED THEN 
+                    INSERT (CONFIG_NAME, CONFIG_DATA, DESCRIPTION) VALUES (SOURCE.CONFIG_NAME, SOURCE.CONFIG_DATA, SOURCE.DESCRIPTION)
+                """
+                
+                session.sql(merge_sql, params=[config_name, config_json, description]).collect()
+                success_count += 1
+                
+            except Exception as config_error:
+                st.error(f"❌ Error saving config '{config_name}': {str(config_error)}")
+        
+        if success_count > 0:
+            st.success(f"✅ Successfully saved {success_count} configurations")
+            return True
+        
+        return False
+        
+    except Exception as e:
+        st.error(f"❌ Database error: {str(e)}")
+        return False
+
+def load_configurations_from_storage():
+    """Load configurations from Snowflake database table"""
+    try:
+        session = snowflake.snowpark.context.get_active_session()
+        database = st.session_state['config']['database']
+        schema = st.session_state['config']['schema']
+        
+        config_table = f"{database}.{schema}.TELEMETRY_CONFIGS"
+        
+        # Check if table exists
+        try:
+            load_sql = f"SELECT CONFIG_NAME, CONFIG_DATA FROM {config_table} ORDER BY UPDATED_TIMESTAMP DESC"
+            results = session.sql(load_sql).collect()
+            
+            loaded_configs = {}
+            for row in results:
+                config_name = row['CONFIG_NAME']
+                config_data = row['CONFIG_DATA']
+                
+                try:
+                    if isinstance(config_data, dict):
+                        loaded_configs[config_name] = config_data
+                    else:
+                        loaded_configs[config_name] = json.loads(str(config_data))
+                except:
+                    st.warning(f"Could not parse config '{config_name}'")
+            
+            st.session_state.saved_configurations = loaded_configs
+            
+            if loaded_configs:
+                st.success(f"✅ Loaded {len(loaded_configs)} configurations")
+            
+            return True
+            
+        except Exception as table_error:
+            st.info("📋 No configuration table found")
+            st.session_state.saved_configurations = {}
+            return True
+        
+    except Exception as e:
+        st.error(f"❌ Error loading configurations: {str(e)}")
+        return False
+
+# MEASURE MANAGEMENT FUNCTIONS
+
+def get_normal_ranges():
+    """Convert measures to the format expected by existing functions"""
+    ranges = {}
+    for measure in st.session_state.measures:
+        ranges[measure['name']] = {
+            'min': measure['nom_low'],
+            'max': measure['nom_high'], 
+            'unit': measure['unit']
+        }
+    return ranges
+
+def get_measure_by_name(name):
+    """Get measure configuration by name"""
+    for measure in st.session_state.measures:
+        if measure['name'] == name:
+            return measure
+    return None
+
+# TABLE CREATION AND MANAGEMENT FUNCTIONS
+
+def create_schema_if_not_exists(session, database, schema):
+    """Create schema if it doesn't exist"""
+    try:
+        session.sql(f"CREATE SCHEMA IF NOT EXISTS {database}.{schema}").collect()
+        st.success(f"✅ Schema {database}.{schema} ready")
+        return True
+    except Exception as e:
+        st.error(f"❌ Could not create schema: {str(e)}")
+        return False
+
+def create_telemetry_table(session, database, schema, table):
+    """Create telemetry table with base columns only"""
+    try:
+        table_sql = f"""
+        CREATE TABLE IF NOT EXISTS {database}.{schema}.{table} (
+            TIMESTAMP TIMESTAMP,
+            TRUCK_ID INTEGER
+        )
+        """
+        session.sql(table_sql).collect()
+        st.success(f"✅ Telemetry table {database}.{schema}.{table} created")
+        st.info("📝 Measure columns will be added automatically")
+        return True
+    except Exception as e:
+        st.error(f"❌ Error creating telemetry table: {str(e)}")
+        return False
+
+def create_config_table(session, database, schema):
+    """Create configuration table"""
+    try:
+        config_table = f"{database}.{schema}.TELEMETRY_CONFIGS"
+        config_sql = f"""
+        CREATE TABLE IF NOT EXISTS {config_table} (
+            CONFIG_NAME VARCHAR(255) PRIMARY KEY,
+            CONFIG_DATA VARIANT,
+            DESCRIPTION VARCHAR(1000),
+            CREATED_TIMESTAMP TIMESTAMP DEFAULT CURRENT_TIMESTAMP(),
+            UPDATED_TIMESTAMP TIMESTAMP DEFAULT CURRENT_TIMESTAMP()
+        )
+        """
+        session.sql(config_sql).collect()
+        st.success(f"✅ Configuration table {config_table} ready")
+        return True
+    except Exception as e:
+        st.error(f"❌ Error creating configuration table: {str(e)}")
+        return False
+
+def ensure_table_has_measure_columns(session, database, schema, table):
+    """Add any missing measure columns to the table"""
+    try:
+        # Get current columns
+        desc_result = session.sql(f"DESCRIBE TABLE {database}.{schema}.{table}").collect()
+        existing_columns = {row['name'].upper() for row in desc_result}
+        
+        # Add missing measure columns
+        for measure in st.session_state.measures:
+            col_name = measure['name'].upper()
+            if col_name not in existing_columns:
+                col_type = "INTEGER" if measure['data_type'] == 'INTEGER' else "DOUBLE"
+                alter_sql = f"ALTER TABLE {database}.{schema}.{table} ADD COLUMN {col_name} {col_type}"
+                session.sql(alter_sql).collect()
+                st.success(f"✅ Added column {col_name}")
+        
+        return True
+    except Exception as e:
+        st.error(f"❌ Error adding columns: {str(e)}")
+        return False
+
+# DATA GENERATION FUNCTIONS
+
+def generate_sensor_value(sensor, truck_id, timestamp=None):
+    """Generate a sensor value for a truck"""
+    normal_ranges = get_normal_ranges()
+    
+    if sensor not in normal_ranges:
+        return 0.0
+    
+    normal_min = normal_ranges[sensor]['min']
+    normal_max = normal_ranges[sensor]['max']
+    normal_mid = (normal_min + normal_max) / 2
+    
+    # Check for custom ranges
+    if truck_id in st.session_state['truck_custom_ranges'] and sensor in st.session_state['truck_custom_ranges'][truck_id]:
+        custom_range = st.session_state['truck_custom_ranges'][truck_id][sensor]
+        value = random.uniform(custom_range['min'], custom_range['max'])
+    else:
+        # Normal range with 5% variation
+        range_width = normal_max - normal_min
+        variation = range_width * 0.05
+        value = random.uniform(normal_mid - variation, normal_mid + variation)
+    
+    # Round based on data type
+    measure = get_measure_by_name(sensor)
+    if measure and measure['data_type'] == 'INTEGER':
+        return int(value)
+    elif sensor == 'ENGINE_BOOST_RATIO':
+        return round(value, 3)
+    else:
+        return round(value, 1)
+
+def write_to_snowflake(session, df, database, schema, table):
+    """Write dataframe to Snowflake table"""
+    try:
+        # Ensure table has all needed columns
+        ensure_table_has_measure_columns(session, database, schema, table)
+        
+        # Insert data row by row
+        table_name = f"{database}.{schema}.{table}"
+        
+        for _, row in df.iterrows():
+            timestamp_str = row['TIMESTAMP'].strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+            
+            columns = list(df.columns)
+            values = []
+            
+            for col in columns:
+                if col == 'TIMESTAMP':
+                    values.append(f"TO_TIMESTAMP('{timestamp_str}')")
+                else:
+                    val = row[col]
+                    if pd.isna(val):
+                        values.append('NULL')
+                    elif isinstance(val, (int, float)):
+                        values.append(str(val))
+                    else:
+                        values.append(f"'{str(val)}'")
+            
+            insert_sql = f"INSERT INTO {table_name} ({', '.join(columns)}) VALUES ({', '.join(values)})"
+            session.sql(insert_sql).collect()
+        
+        return True
+        
+    except Exception as e:
+        st.error(f"❌ Error writing to Snowflake: {str(e)}")
+        return False
+
+def save_truck_custom_range(truck_id, sensor, min_val, max_val):
+    """Save custom range for a truck sensor"""
+    if truck_id not in st.session_state['truck_custom_ranges']:
+        st.session_state['truck_custom_ranges'][truck_id] = {}
+    
+    st.session_state['truck_custom_ranges'][truck_id][sensor] = {
+        'min': float(min_val),
+        'max': float(max_val)
+    }
+
+def clear_truck_custom_ranges(truck_id):
+    """Clear all custom ranges for a truck"""
+    if truck_id in st.session_state['truck_custom_ranges']:
+        del st.session_state['truck_custom_ranges'][truck_id]
+        return True
+    return False
+
+# UI RENDER FUNCTIONS
+
+def render_measure_configuration():
+    """Render measure configuration interface"""
+    st.header("📊 Measure Configuration")
+    
+    # Add new measure
+    with st.expander("➕ Add New Measure", expanded=not st.session_state.measures):
+        with st.form("add_measure_form"):
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                measure_name = st.text_input("Measure Name", placeholder="e.g., ENGINE_TEMP")
+                nom_low = st.number_input("Normal Range Low", value=50.0)
+                nom_high = st.number_input("Normal Range High", value=100.0)
+            
+            with col2:
+                unit = st.text_input("Unit", placeholder="e.g., °C, kPa, ppm")
+                data_type = st.selectbox("Data Type", ["DOUBLE", "INTEGER"])
+            
+            if st.form_submit_button("➕ Add Measure", type="primary"):
+                existing_names = [m['name'] for m in st.session_state.measures]
+                
+                if not measure_name.strip():
+                    st.error("❌ Please enter a measure name")
+                elif measure_name.upper().replace(' ', '_') in existing_names:
+                    st.error(f"❌ Measure already exists")
+                elif nom_low >= nom_high:
+                    st.error("❌ Low must be less than high")
+                else:
+                    new_measure = {
+                        'id': str(uuid.uuid4()),
+                        'name': measure_name.upper().replace(' ', '_'),
+                        'nom_low': float(nom_low),
+                        'nom_high': float(nom_high),
+                        'unit': unit,
+                        'data_type': data_type
+                    }
+                    st.session_state.measures.append(new_measure)
+                    st.success(f"✅ Added measure: {measure_name}")
+                    st.rerun()
+    
+    # Show existing measures
+    if st.session_state.measures:
+        st.subheader("Configured Measures")
+        for i, measure in enumerate(st.session_state.measures):
+            with st.expander(f"📊 {measure['name']}", expanded=False):
+                col1, col2, col3 = st.columns([2, 2, 1])
+                
+                with col1:
+                    st.write(f"**Range:** {measure['nom_low']} - {measure['nom_high']} {measure['unit']}")
+                    st.write(f"**Type:** {measure['data_type']}")
+                
+                with col2:
+                    midpoint = (measure['nom_low'] + measure['nom_high']) / 2
+                    st.write(f"**Midpoint:** {midpoint:.1f}")
+                
+                with col3:
+                    if st.button("🗑️ Delete", key=f"delete_measure_{i}"):
+                        # Clear truck custom ranges for this measure
+                        for truck_id in st.session_state.truck_custom_ranges:
+                            if measure['name'] in st.session_state.truck_custom_ranges[truck_id]:
+                                del st.session_state.truck_custom_ranges[truck_id][measure['name']]
+                        
+                        st.session_state.measures.pop(i)
+                        st.success(f"✅ Deleted measure: {measure['name']}")
+                        st.rerun()
+
+def render_configuration_management():
+    """Render configuration save/load interface"""
+    st.header("💾 Configuration Management")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("💾 Save Configuration")
+        with st.form("save_config_form"):
+            config_name = st.text_input("Configuration Name")
+            config_description = st.text_area("Description", height=100)
+            
+            if st.form_submit_button("💾 Save Configuration", type="primary"):
+                if not config_name.strip():
+                    st.error("❌ Please enter a configuration name")
+                else:
+                    config_data = {
+                        'name': config_name,
+                        'description': config_description,
+                        'timestamp': datetime.now().isoformat(),
+                        'config': st.session_state.config.copy(),
+                        'measures': [m.copy() for m in st.session_state.measures],
+                        'truck_custom_ranges': st.session_state.truck_custom_ranges.copy()
+                    }
+                    
+                    st.session_state.saved_configurations[config_name] = config_data
+                    
+                    if save_configurations_to_storage():
+                        st.success(f"✅ Configuration '{config_name}' saved!")
+                        st.rerun()
+    
+    with col2:
+        st.subheader("📥 Load Configuration")
+        
+        if st.button("🔄 Refresh from DB"):
+            load_configurations_from_storage()
+            st.rerun()
+        
+        config_count = len(st.session_state.saved_configurations)
+        if config_count > 0:
+            st.success(f"📋 {config_count} configurations available")
+        
+        if st.session_state.saved_configurations:
+            selected_config = st.selectbox("Select Configuration", list(st.session_state.saved_configurations.keys()))
+            
+            if selected_config:
+                config_data = st.session_state.saved_configurations[selected_config]
+                
+                with st.container(border=True):
+                    st.write(f"**Name:** {config_data.get('name', 'Unknown')}")
+                    st.write(f"**Description:** {config_data.get('description', 'No description')}")
+                    st.write(f"**Measures:** {len(config_data.get('measures', []))}")
+                
+                col_load, col_delete = st.columns(2)
+                
+                with col_load:
+                    if st.button("📥 Load Configuration", type="primary"):
+                        try:
+                            st.session_state.running = False
+                            st.session_state.config = config_data['config'].copy()
+                            st.session_state.measures = [m.copy() for m in config_data['measures']]
+                            st.session_state.truck_custom_ranges = config_data.get('truck_custom_ranges', {}).copy()
+                            st.session_state.total_rows_generated = 0
+                            st.session_state.current_session_rows = 0
+                            st.session_state.latest_data = None
+                            st.success(f"✅ Configuration '{selected_config}' loaded!")
+                        except Exception as e:
+                            st.error(f"❌ Error loading: {str(e)}")
+                
+                with col_delete:
+                    if st.button("🗑️ Delete"):
+                        del st.session_state.saved_configurations[selected_config]
+                        try:
+                            session = snowflake.snowpark.context.get_active_session()
+                            database = st.session_state['config']['database']
+                            schema = st.session_state['config']['schema']
+                            delete_sql = f"DELETE FROM {database}.{schema}.TELEMETRY_CONFIGS WHERE CONFIG_NAME = ?"
+                            session.sql(delete_sql, params=[selected_config]).collect()
+                        except:
+                            pass
+                        st.success(f"✅ Deleted '{selected_config}'")
+                        st.rerun()
+        else:
+            st.info("No saved configurations available")
+
+# MAIN APPLICATION
+
+def main():
+    initialize_session_state()
+    
+    st.markdown("""
+    <style>
+    .block-container { max-width: 1400px; padding: 1rem; }
+    .stDataFrame { width: 100%; }
+    [data-testid="stMetricValue"] { width: 100%; white-space: nowrap; overflow: visible !important; }
+    </style>
+    """, unsafe_allow_html=True)
+    
+    st.title("Enhanced Telemetry Simulator")
+    
+    try:
+        session = snowflake.snowpark.context.get_active_session()
+    except Exception as e:
+        st.error(f"Failed to connect to Snowflake: {str(e)}")
+        return
+    
+    # Load configurations on startup
+    if not st.session_state.saved_configurations:
+        load_configurations_from_storage()
+    
+    # Navigation tabs
+    tab_config, tab_measures, tab_save_load, tab_generator = st.tabs([
+        "⚙️ Configuration", "📊 Measures", "💾 Save/Load", "▶️ Generator"
+    ])
+    
+    with tab_config:
+        st.header("General Configuration")
+        
+        # Database Connection
+        st.subheader("Database Connection")
+        
+        col1, col2, col3 = st.columns(3)
+        
+        with col1:
+            databases = get_databases(session)
+            if databases:
+                current_db = st.session_state['config']['database']
+                db_index = databases.index(current_db) if current_db in databases else 0
+                selected_db = st.selectbox("Database", databases, index=db_index)
+            else:
+                selected_db = st.text_input("Database", value=st.session_state['config']['database'])
+        
+        with col2:
+            if selected_db:
+                schemas = get_schemas(session, selected_db)
+                if schemas:
+                    current_schema = st.session_state['config']['schema']
+                    schema_index = schemas.index(current_schema) if current_schema in schemas else 0
+                    selected_schema = st.selectbox("Schema", schemas, index=schema_index)
+                else:
+                    selected_schema = st.text_input("Schema", value=st.session_state['config']['schema'])
+            else:
+                st.info("Select database first")
+                selected_schema = st.session_state['config']['schema']
+        
+        with col3:
+            if selected_db and selected_schema:
+                tables = get_tables(session, selected_db, selected_schema)
+                table_options = ['TELEMETRY_DATA'] + [t for t in tables if t != 'TELEMETRY_DATA']
+                current_table = st.session_state['config']['table']
+                table_index = table_options.index(current_table) if current_table in table_options else 0
+                selected_table = st.selectbox("Table", table_options, index=table_index)
+            else:
+                st.info("Select database and schema first")
+                selected_table = st.text_input("Table", value=st.session_state['config']['table'])
+        
+        # Update config
+        st.session_state['config'].update({
+            'database': selected_db,
+            'schema': selected_schema,
+            'table': selected_table
+        })
+        
+        if selected_db and selected_schema and selected_table:
+            st.info(f"📍 **Current:** {selected_db}.{selected_schema}.{selected_table}")
+        
+        # Database Setup
+        st.subheader("Database Setup")
+        col_create, col_sync = st.columns(2)
+        
+        with col_create:
+            if st.button("🔧 Create Tables", use_container_width=True):
+                if selected_db and selected_schema and selected_table:
+                    success = True
+                    success &= create_schema_if_not_exists(session, selected_db, selected_schema)
+                    success &= create_config_table(session, selected_db, selected_schema)
+                    success &= create_telemetry_table(session, selected_db, selected_schema, selected_table)
+                    if success:
+                        st.balloons()
+                else:
+                    st.error("❌ Please select database, schema, and table first")
+        
+        with col_sync:
+            if st.button("🔄 Sync Table", use_container_width=True):
+                if selected_db and selected_schema and selected_table:
+                    if ensure_table_has_measure_columns(session, selected_db, selected_schema, selected_table):
+                        st.success("✅ Table synchronized!")
+                else:
+                    st.error("❌ Please select database, schema, and table first")
+        
+        # Other settings
+        st.subheader("Settings")
+        col_trucks, col_freq = st.columns(2)
+        
+        with col_trucks:
+            num_trucks = st.number_input("Number of Trucks", min_value=1, max_value=1000, 
+                                       value=st.session_state['config']['num_trucks'])
+        
+        with col_freq:
+            write_frequency = st.number_input("Write Frequency (seconds)", min_value=1, 
+                                            value=st.session_state['config']['write_frequency'])
+        
+        st.session_state['config'].update({
+            'num_trucks': num_trucks,
+            'write_frequency': write_frequency
+        })
+    
+    with tab_measures:
+        render_measure_configuration()
+    
+    with tab_save_load:
+        render_configuration_management()
+    
+    with tab_generator:
+        st.header("Generator Controls")
+        
+        # Status Display
+        status_cols = st.columns([1, 1, 1, 2])
+        with status_cols[0]:
+            st.metric("Total Rows", st.session_state['total_rows_generated'])
+        with status_cols[1]:
+            st.metric("Session Rows", st.session_state['current_session_rows'])
+        with status_cols[2]:
+            st.metric("Status", "Running" if st.session_state['running'] else "Stopped")
+        with status_cols[3]:
+            current_ts = st.session_state.get('current_timestamp', datetime.now())
+            st.metric("Current Timestamp", current_ts.strftime("%Y-%m-%d %H:%M:%S"))
+        
+        # Control Buttons
+        control_cols = st.columns(3)
+        if not st.session_state['running']:
+            if control_cols[0].button("▶️ Start", use_container_width=True):
+                st.session_state['running'] = True
+                st.session_state['last_batch_time'] = time_module.time()
+                st.session_state['current_session_rows'] = 0
+        else:
+            if control_cols[0].button("⏹️ Stop", use_container_width=True):
+                st.session_state['running'] = False
+                st.rerun()
+        
+        if control_cols[1].button("🔄 Reset Counters", use_container_width=True):
+            st.session_state['total_rows_generated'] = 0
+            st.session_state['current_session_rows'] = 0
+            st.rerun()
+        
+        # Truck Customization
+        if st.session_state['config']['num_trucks'] > 0:
+            st.header("Truck Customization")
+            
+            truck_options = list(range(1, st.session_state['config']['num_trucks'] + 1))
+            custom_truck_id = st.selectbox("Select Truck to Customize", truck_options)
+            
+            has_custom_settings = custom_truck_id in st.session_state['truck_custom_ranges']
+            
+            if has_custom_settings and st.button("Reset to Normal Ranges"):
+                clear_truck_custom_ranges(custom_truck_id)
+                st.success(f"Truck {custom_truck_id} reset to normal ranges")
+                st.rerun()
+            
+            st.subheader(f"Measure Settings for Truck {custom_truck_id}")
+            
+            for measure in st.session_state.measures:
+                measure_name = measure['name']
+                normal_min = measure['nom_low']
+                normal_max = measure['nom_high']
+                unit = measure['unit']
+                
+                # Get current custom range
+                if custom_truck_id in st.session_state['truck_custom_ranges'] and measure_name in st.session_state['truck_custom_ranges'][custom_truck_id]:
+                    custom_range = st.session_state['truck_custom_ranges'][custom_truck_id][measure_name]
+                    current_min = custom_range['min']
+                    current_max = custom_range['max']
+                else:
+                    current_min = normal_min
+                    current_max = normal_max
+                
+                st.write(f"**{measure_name}** (Normal: {normal_min}-{normal_max} {unit})")
+                
+                col1, col2, col3 = st.columns([1, 1, 1])
+                
+                with col1:
+                    min_val = st.number_input(
+                        f"Min value for {measure_name}",
+                        value=float(current_min),
+                        key=f"min_{custom_truck_id}_{measure_name}"
+                    )
+                
+                with col2:
+                    max_val = st.number_input(
+                        f"Max value for {measure_name}",
+                        value=float(current_max),
+                        key=f"max_{custom_truck_id}_{measure_name}"
+                    )
+                
+                with col3:
+                    if st.button(f"Apply", key=f"apply_{custom_truck_id}_{measure_name}"):
+                        if min_val != normal_min or max_val != normal_max:
+                            save_truck_custom_range(custom_truck_id, measure_name, min_val, max_val)
+                            st.success(f"Custom range saved: {min_val}-{max_val} {unit}")
+                        else:
+                            # Reset to normal if values match
+                            if custom_truck_id in st.session_state['truck_custom_ranges'] and measure_name in st.session_state['truck_custom_ranges'][custom_truck_id]:
+                                del st.session_state['truck_custom_ranges'][custom_truck_id][measure_name]
+                                if not st.session_state['truck_custom_ranges'][custom_truck_id]:
+                                    del st.session_state['truck_custom_ranges'][custom_truck_id]
+                            st.success(f"Reset to normal: {normal_min}-{normal_max} {unit}")
+                
+                # Show current status
+                if custom_truck_id in st.session_state['truck_custom_ranges'] and measure_name in st.session_state['truck_custom_ranges'][custom_truck_id]:
+                    custom_range = st.session_state['truck_custom_ranges'][custom_truck_id][measure_name]
+                    st.info(f"CUSTOM: {custom_range['min']}-{custom_range['max']} {unit}")
+                else:
+                    st.info(f"NORMAL: {normal_min}-{normal_max} {unit}")
+                
+                st.markdown("---")
+            
+            # Show trucks with custom settings
+            if st.session_state['truck_custom_ranges']:
+                st.subheader("Trucks with Custom Settings")
+                custom_data = []
+                for t_id, sensors in st.session_state['truck_custom_ranges'].items():
+                    if sensors:
+                        custom_data.append({
+                            "Truck ID": t_id,
+                            "Custom Measures": ", ".join(sensors.keys())
+                        })
+                if custom_data:
+                    st.table(pd.DataFrame(custom_data))
+        
+        # Runtime data display
+        if st.session_state['running']:
+            if st.session_state['latest_data'] is not None:
+                st.subheader("Latest Generated Data")
+                
+                def highlight_abnormal(val, col):
+                    normal_ranges = get_normal_ranges()
+                    if col in normal_ranges:
+                        if val < normal_ranges[col]['min']:
+                            return 'background-color: #ADD8E6'
+                        elif val > normal_ranges[col]['max']:
+                            return 'background-color: #FFCCCC'
+                    return ''
+                
+                styled_df = st.session_state['latest_data'].style.apply(
+                    lambda x: [highlight_abnormal(val, col) for val, col in zip(x, st.session_state['latest_data'].columns)], 
+                    axis=1
+                )
+                
+                st.dataframe(styled_df, use_container_width=True)
+        
+        # Data generation logic
+        if st.session_state['running']:
+            current_time = time_module.time()
+            
+            if current_time - st.session_state['last_batch_time'] >= st.session_state['config']['write_frequency']:
+                # Update timestamp
+                st.session_state['current_timestamp'] = datetime.now()
+                
+                # Generate data
+                batch_rows = []
+                num_trucks = st.session_state['config']['num_trucks']
+                
+                for truck_id in range(1, num_trucks + 1):
+                    row_data = {
+                        'TIMESTAMP': st.session_state['current_timestamp'],
+                        'TRUCK_ID': truck_id
+                    }
+                    
+                    for measure in st.session_state.measures:
+                        row_data[measure['name']] = generate_sensor_value(
+                            measure['name'], 
+                            truck_id, 
+                            timestamp=st.session_state['current_timestamp']
+                        )
+                    
+                    batch_rows.append(row_data)
+                    st.session_state['total_rows_generated'] += 1
+                    st.session_state['current_session_rows'] += 1
+                
+                if batch_rows:
+                    df = pd.DataFrame(batch_rows)
+                    st.session_state['latest_data'] = df.copy()
+                    
+                    try:
+                        success = write_to_snowflake(
+                            session, 
+                            df, 
+                            st.session_state['config']['database'], 
+                            st.session_state['config']['schema'], 
+                            st.session_state['config']['table']
+                        )
+                        if not success:
+                            st.session_state['running'] = False
+                    except Exception as e:
+                        st.error(f"Failed to write data: {str(e)}")
+                        st.session_state['running'] = False
+                
+                st.session_state['last_batch_time'] = time_module.time()
+            
+            time_module.sleep(0.1)
+            
+            if st.session_state['running']:
+                st.rerun()
+
+if __name__ == "__main__":
+    main()
