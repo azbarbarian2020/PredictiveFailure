@@ -1,0 +1,1687 @@
+# IMPORTS AND INITIALIZATION 
+
+import streamlit as st
+import pandas as pd
+import numpy as np
+import json
+import os
+import tempfile
+from datetime import datetime, timedelta, date, time
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import uuid
+
+# SESSION STATE INITIALIZATION
+
+def initialize_session_state():
+    """Initialize all session state variables with proper defaults"""
+    defaults = {
+        'app_initialized': True,
+        'current_step': 1,
+        'base_config': {
+            'entity_prefix': 'TRUCK_',
+            'num_entities': 100,
+            'start_timestamp': '2025-01-01T00:00:00',
+            'time_interval_minutes': 5,
+            'total_time_hours': 168  # 1 week
+        },
+        'measures': [],
+        'failure_modes': [],
+        'entity_assignments': {},
+        'chart_data': {},
+        'show_charts': False,
+        'validation_errors': [],
+        'saved_configurations': {}
+    }
+    
+    for key, value in defaults.items():
+        if key not in st.session_state:
+            st.session_state[key] = value
+
+# SIMPLE MEASURE MANAGEMENT
+
+def render_simple_measure_configuration():
+    """Simple measure configuration interface"""
+    st.header("📊 Sensor Configuration")
+    st.markdown("Define the sensors that will be simulated for each truck.")
+    
+    # Add new measure form
+    with st.expander("➕ Add New Sensor", expanded=not st.session_state.measures):
+        with st.form("add_measure_form"):
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                sensor_name = st.text_input("Sensor Name", placeholder="e.g., ENGINE_TEMP")
+                normal_low = st.number_input("Normal Low Value", value=180.0)
+                normal_high = st.number_input("Normal High Value", value=220.0)
+            
+            with col2:
+                unit = st.text_input("Unit", placeholder="e.g., °F, PSI, V")
+                volatility = st.slider("Normal Volatility (%)", 1, 10, 3)
+            
+            if st.form_submit_button("➕ Add Sensor", type="primary"):
+                if not sensor_name.strip():
+                    st.error("❌ Please enter a sensor name")
+                elif normal_low >= normal_high:
+                    st.error("❌ Low value must be less than high value")
+                else:
+                    new_measure = {
+                        'id': str(uuid.uuid4()),
+                        'name': sensor_name.upper().replace(' ', '_'),
+                        'nom_low': float(normal_low),
+                        'nom_high': float(normal_high),
+                        'volatility_pct': float(volatility),
+                        'unit': unit,
+                        'outlier_low': normal_low * 0.7,  # Auto-calculate outliers
+                        'outlier_high': normal_high * 1.3,
+                        'pct_high_outliers': 2.0,
+                        'pct_low_outliers': 1.0
+                    }
+                    st.session_state.measures.append(new_measure)
+                    st.success(f"✅ Added sensor: {sensor_name}")
+                    st.rerun()
+    
+    # Show existing measures
+    if st.session_state.measures:
+        st.subheader("Configured Sensors")
+        for i, measure in enumerate(st.session_state.measures):
+            with st.expander(f"📊 {measure['name']}", expanded=False):
+                col1, col2, col3 = st.columns([2, 2, 1])
+                
+                with col1:
+                    st.write(f"**Normal Range:** {measure['nom_low']} - {measure['nom_high']} {measure['unit']}")
+                    st.write(f"**Volatility:** {measure['volatility_pct']}%")
+                
+                with col2:
+                    midpoint = (measure['nom_low'] + measure['nom_high']) / 2
+                    st.write(f"**Normal Midpoint:** {midpoint:.1f}")
+                    st.write(f"**Range Width:** {measure['nom_high'] - measure['nom_low']:.1f}")
+                
+                with col3:
+                    if st.button("🗑️ Delete", key=f"delete_measure_{i}"):
+                        st.session_state.measures.pop(i)
+                        st.success(f"✅ Deleted sensor: {measure['name']}")
+                        st.rerun()
+
+# SIMPLE FAILURE MODE CONFIGURATION
+
+def render_simple_failure_configuration():
+    """Enhanced failure configuration with real-time preview updates"""
+    st.header("⚠️ Failure Pattern Configuration")
+    st.markdown("Define how sensors behave during **Warning Phase** and **Critical Phase** before failure.")
+    
+    if not st.session_state.measures:
+        st.error("⚠️ Please add sensors first")
+        return
+    
+    # Add new failure mode
+    with st.expander("➕ Add Failure Pattern", expanded=not st.session_state.failure_modes):
+        st.markdown("### Configure Two-Phase Failure Pattern")
+        st.info("💡 **Warning Phase**: Early signs of trouble (hours of advance notice) \n**Critical Phase**: Rapid deterioration before failure")
+        
+        # Basic Settings (outside form for real-time updates)
+        st.subheader("🔧 Basic Settings")
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            failure_name = st.text_input("Failure Type", placeholder="e.g., ENGINE_FAILURE", key="failure_name_input")
+            
+            # Select affected sensor
+            measure_options = {m['name']: m for m in st.session_state.measures}
+            selected_measure_name = st.selectbox("Primary Sensor", list(measure_options.keys()), key="measure_selector")
+            selected_measure = measure_options[selected_measure_name]
+        
+        with col2:
+            # Timeline
+            st.write("**Failure Timeline:**")
+            warning_hours = st.number_input("Warning Period (hours)", min_value=1, max_value=24, value=8, key="warning_hours_input")
+            critical_hours = st.number_input("Critical Period (hours)", min_value=1, max_value=12, value=3, key="critical_hours_input")
+            
+            total_time = warning_hours + critical_hours
+            st.info(f"**Total advance warning: {total_time} hours**")
+        
+        # Warning Phase Configuration
+        st.subheader("⚠️ Warning Phase Pattern")
+        st.markdown(f"*How does **{selected_measure_name}** behave during the {warning_hours}-hour warning period?*")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            warning_pattern = st.radio(
+                "Warning Phase Behavior",
+                ["Trend Higher", "Trend Lower", "More Volatile", "Stable (Normal)"],
+                key="warning_pattern_radio",
+                help="How the sensor changes during early warning phase"
+            )
+            
+            if warning_pattern in ["Trend Higher", "Trend Lower"]:
+                warning_strength = st.number_input(
+                    "Warning Trend Strength (%)", 
+                    min_value=5, max_value=40, value=15,
+                    key="warning_strength_input",
+                    help="How much the sensor changes during warning phase"
+                )
+            elif warning_pattern == "More Volatile":
+                warning_volatility = st.number_input(
+                    "Warning Volatility Multiplier", 
+                    min_value=1.5, max_value=4.0, value=2.5, step=0.1,
+                    key="warning_volatility_input",
+                    help="How much more erratic the sensor becomes"
+                )
+        
+        with col2:
+            # Warning phase preview (updates automatically)
+            st.write("**Warning Phase Preview:**")
+            normal_mid = (selected_measure['nom_low'] + selected_measure['nom_high']) / 2
+            
+            if warning_pattern == "Trend Higher":
+                warning_strength = st.session_state.get('warning_strength_input', 15)
+                warning_level = normal_mid * (1 + warning_strength/100)
+                st.write(f"Normal: {normal_mid:.1f} {selected_measure['unit']}")
+                st.write(f"Warning End: {warning_level:.1f} {selected_measure['unit']} ↗️")
+            elif warning_pattern == "Trend Lower":
+                warning_strength = st.session_state.get('warning_strength_input', 15)
+                warning_level = normal_mid * (1 - warning_strength/100)
+                st.write(f"Normal: {normal_mid:.1f} {selected_measure['unit']}")
+                st.write(f"Warning End: {warning_level:.1f} {selected_measure['unit']} ↘️")
+            elif warning_pattern == "More Volatile":
+                warning_volatility = st.session_state.get('warning_volatility_input', 2.5)
+                base_volatility = selected_measure['volatility_pct']
+                warning_vol = base_volatility * warning_volatility
+                st.write(f"Normal: {normal_mid:.1f} ± {base_volatility:.1f}%")
+                st.write(f"Warning: {normal_mid:.1f} ± {warning_vol:.1f}% 📈📉")
+            else:  # Stable
+                st.write(f"Stays Normal: {normal_mid:.1f} {selected_measure['unit']}")
+                st.write("No change during warning ➡️")
+        
+        # Critical Phase Configuration
+        st.subheader("🚨 Critical Phase Pattern")
+        st.markdown(f"*How does **{selected_measure_name}** behave during the final {critical_hours}-hour critical period?*")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            critical_pattern = st.radio(
+                "Critical Phase Behavior",
+                ["Rapid Higher", "Rapid Lower", "Extremely Volatile", "Sudden Drop/Spike"],
+                key="critical_pattern_radio",
+                help="How the sensor behaves in final hours before failure"
+            )
+            
+            if critical_pattern in ["Rapid Higher", "Rapid Lower"]:
+                critical_strength = st.number_input(
+                    "Critical Change Strength (%)", 
+                    min_value=20, max_value=80, value=40,
+                    key="critical_strength_input",
+                    help="How dramatically the sensor changes in critical phase"
+                )
+            elif critical_pattern == "Extremely Volatile":
+                critical_volatility = st.number_input(
+                    "Critical Volatility Multiplier", 
+                    min_value=3.0, max_value=8.0, value=5.0, step=0.1,
+                    key="critical_volatility_input",
+                    help="Extreme volatility level in critical phase"
+                )
+            elif critical_pattern == "Sudden Drop/Spike":
+                critical_sudden = st.number_input(
+                    "Sudden Change Magnitude (%)", 
+                    min_value=30, max_value=100, value=60,
+                    key="critical_sudden_input",
+                    help="Size of sudden change at start of critical phase"
+                )
+        
+        with col2:
+            # Critical phase preview (updates automatically)
+            st.write("**Critical Phase Preview:**")
+            
+            # Get warning end level for critical phase calculation
+            if warning_pattern == "Trend Higher":
+                warning_end_level = normal_mid * (1 + st.session_state.get('warning_strength_input', 15)/100)
+            elif warning_pattern == "Trend Lower":
+                warning_end_level = normal_mid * (1 - st.session_state.get('warning_strength_input', 15)/100)
+            else:
+                warning_end_level = normal_mid
+            
+            if critical_pattern == "Rapid Higher":
+                critical_strength = st.session_state.get('critical_strength_input', 40)
+                critical_level = warning_end_level * (1 + critical_strength/100)
+                st.write(f"Warning End: {warning_end_level:.1f} {selected_measure['unit']}")
+                st.write(f"Critical End: {critical_level:.1f} {selected_measure['unit']} ⬆️⬆️")
+            elif critical_pattern == "Rapid Lower":
+                critical_strength = st.session_state.get('critical_strength_input', 40)
+                critical_level = warning_end_level * (1 - critical_strength/100)
+                st.write(f"Warning End: {warning_end_level:.1f} {selected_measure['unit']}")
+                st.write(f"Critical End: {critical_level:.1f} {selected_measure['unit']} ⬇️⬇️")
+            elif critical_pattern == "Extremely Volatile":
+                critical_volatility = st.session_state.get('critical_volatility_input', 5.0)
+                base_vol = selected_measure['volatility_pct']
+                critical_vol = base_vol * critical_volatility
+                st.write(f"Warning End: {warning_end_level:.1f} {selected_measure['unit']}")
+                st.write(f"Critical: ± {critical_vol:.1f}% chaos 🌪️")
+            else:  # Sudden Drop/Spike
+                critical_sudden = st.session_state.get('critical_sudden_input', 60)
+                sudden_level = warning_end_level * (1 + critical_sudden/100)  # Assume spike
+                st.write(f"Warning End: {warning_end_level:.1f} {selected_measure['unit']}")
+                st.write(f"Sudden Change: {sudden_level:.1f} {selected_measure['unit']} ⚡")
+        
+        # Overall Pattern Summary
+        st.subheader("📋 Complete Pattern Summary")
+        col1, col2, col3 = st.columns(3)
+        
+        with col1:
+            st.write("**🔵 Normal Operation**")
+            st.write(f"{normal_mid:.1f} {selected_measure['unit']}")
+            st.write("Baseline behavior")
+        
+        with col2:
+            st.write(f"**⚠️ Warning Phase ({warning_hours}h)**")
+            if warning_pattern == "Stable (Normal)":
+                st.write("No significant change")
+            else:
+                st.write(f"{warning_pattern} pattern")
+            st.write("Early detection possible")
+        
+        with col3:
+            st.write(f"**🚨 Critical Phase ({critical_hours}h)**")
+            st.write(f"{critical_pattern} pattern")
+            st.write("Imminent failure")
+        
+        # Submit button
+        if st.button("➕ Add Two-Phase Failure Pattern", type="primary"):
+            if not failure_name.strip():
+                st.error("❌ Please enter a failure name")
+            else:
+                # Build failure configuration
+                new_failure = {
+                    'id': str(uuid.uuid4()),
+                    'name': failure_name.upper().replace(' ', '_'),
+                    'measure_id': selected_measure['id'],
+                    'measure_name': selected_measure['name'],
+                    'warning_hours': warning_hours,
+                    'critical_hours': critical_hours,
+                    'normal_mid': normal_mid,
+                    # Auto-randomized timing
+                    'timing_mode': 'Random Spread',
+                    'start_day_min': 1,
+                    'start_day_max': 5,
+                    'time_spread_hours': 4,
+                    # Warning phase pattern
+                    'warning_pattern': warning_pattern,
+                    # Critical phase pattern  
+                    'critical_pattern': critical_pattern
+                }
+                
+                # Add warning phase parameters
+                if warning_pattern in ["Trend Higher", "Trend Lower"]:
+                    new_failure['warning_strength'] = st.session_state.get('warning_strength_input', 15)
+                    direction = 'up' if warning_pattern == "Trend Higher" else 'down'
+                    warning_level = normal_mid * (1 + st.session_state.get('warning_strength_input', 15)/100) if direction == 'up' else normal_mid * (1 - st.session_state.get('warning_strength_input', 15)/100)
+                    new_failure['warning_level'] = warning_level
+                    new_failure['warning_direction'] = direction
+                elif warning_pattern == "More Volatile":
+                    new_failure['warning_volatility'] = st.session_state.get('warning_volatility_input', 2.5)
+                    new_failure['warning_level'] = normal_mid
+                else:  # Stable
+                    new_failure['warning_level'] = normal_mid
+                
+                # Add critical phase parameters
+                warning_end_level = new_failure.get('warning_level', normal_mid)
+                
+                if critical_pattern in ["Rapid Higher", "Rapid Lower"]:
+                    new_failure['critical_strength'] = st.session_state.get('critical_strength_input', 40)
+                    direction = 'up' if critical_pattern == "Rapid Higher" else 'down'
+                    critical_level = warning_end_level * (1 + st.session_state.get('critical_strength_input', 40)/100) if direction == 'up' else warning_end_level * (1 - st.session_state.get('critical_strength_input', 40)/100)
+                    new_failure['critical_level'] = critical_level
+                    new_failure['critical_direction'] = direction
+                elif critical_pattern == "Extremely Volatile":
+                    new_failure['critical_volatility'] = st.session_state.get('critical_volatility_input', 5.0)
+                    new_failure['critical_level'] = warning_end_level
+                elif critical_pattern == "Sudden Drop/Spike":
+                    new_failure['critical_sudden'] = st.session_state.get('critical_sudden_input', 60)
+                    # Assume spike for now
+                    sudden_level = warning_end_level * (1 + st.session_state.get('critical_sudden_input', 60)/100)
+                    new_failure['critical_level'] = sudden_level
+                
+                st.session_state.failure_modes.append(new_failure)
+                st.success(f"✅ Added two-phase failure pattern: {failure_name}")
+                st.rerun()
+    
+    # Show existing failure modes (same as before)
+    if st.session_state.failure_modes:
+        st.subheader("Configured Failure Patterns")
+        for i, failure in enumerate(st.session_state.failure_modes):
+            with st.expander(f"⚠️ {failure['name']} - {failure['measure_name']}", expanded=False):
+                col1, col2, col3 = st.columns([2, 2, 1])
+                
+                with col1:
+                    st.write(f"**Type:** {failure['name']}")
+                    st.write(f"**Sensor:** {failure['measure_name']}")
+                    
+                    # Warning phase info
+                    warning_desc = failure.get('warning_pattern', 'Unknown')
+                    if 'warning_strength' in failure:
+                        warning_desc += f" ({failure['warning_strength']}%)"
+                    elif 'warning_volatility' in failure:
+                        warning_desc += f" ({failure['warning_volatility']}x)"
+                    st.write(f"**Warning:** {warning_desc}")
+                
+                with col2:
+                    # Timeline and critical phase info
+                    st.write(f"**Timeline:** {failure['warning_hours']}h + {failure['critical_hours']}h")
+                    
+                    critical_desc = failure.get('critical_pattern', 'Unknown')
+                    if 'critical_strength' in failure:
+                        critical_desc += f" ({failure['critical_strength']}%)"
+                    elif 'critical_volatility' in failure:
+                        critical_desc += f" ({failure['critical_volatility']}x)"
+                    elif 'critical_sudden' in failure:
+                        critical_desc += f" ({failure['critical_sudden']}%)"
+                    st.write(f"**Critical:** {critical_desc}")
+                    
+                    total = failure['warning_hours'] + failure['critical_hours']
+                    st.caption(f"🎲 Total: {total}h (timing auto-randomized)")
+                
+                with col3:
+                    if st.button("🗑️ Delete", key=f"delete_failure_{i}"):
+                        # Remove entity assignments for this failure
+                        st.session_state.entity_assignments = {
+                            k: v for k, v in st.session_state.entity_assignments.items()
+                            if v != failure['id']
+                        }
+                        st.session_state.failure_modes.pop(i)
+                        st.success(f"✅ Deleted failure: {failure['name']}")
+                        st.rerun()
+
+# SIMPLE ENTITY ASSIGNMENT
+
+def render_simple_entity_assignment():
+    """Simple entity assignment interface"""
+    st.header("🚛 Truck Assignment")
+    st.markdown("Assign failure patterns to specific trucks.")
+    
+    if not st.session_state.failure_modes:
+        st.error("⚠️ Please add failure patterns first")
+        return
+    
+    # Generate truck list
+    base = st.session_state.base_config
+    total_trucks = base['num_entities']
+    
+    # Show current assignments summary
+    if st.session_state.entity_assignments:
+        st.subheader("Current Assignments")
+        assignment_summary = {}
+        for entity, failure_id in st.session_state.entity_assignments.items():
+            failure_name = next(
+                (f['name'] for f in st.session_state.failure_modes if f['id'] == failure_id),
+                "Unknown"
+            )
+            if failure_name not in assignment_summary:
+                assignment_summary[failure_name] = 0
+            assignment_summary[failure_name] += 1
+        
+        col1, col2 = st.columns(2)
+        with col1:
+            for failure_name, count in assignment_summary.items():
+                st.metric(f"{failure_name}", f"{count} trucks")
+        with col2:
+            assigned_count = len(st.session_state.entity_assignments)
+            normal_count = total_trucks - assigned_count
+            st.metric("Normal Trucks", normal_count)
+            st.metric("Total Trucks", total_trucks)
+    
+    # Assignment interface
+    st.subheader("Assign Trucks to Failures")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        # Select failure type
+        failure_options = {f['name']: f['id'] for f in st.session_state.failure_modes}
+        selected_failure_name = st.selectbox("Failure Type", list(failure_options.keys()))
+        selected_failure_id = failure_options[selected_failure_name]
+        
+        # Number to assign
+        assigned_count = len(st.session_state.entity_assignments)
+        available_count = total_trucks - assigned_count
+        
+        if available_count > 0:
+            num_to_assign = st.slider("Number of Trucks", 1, min(available_count, 20), 
+                                     value=min(3, available_count))
+        else:
+            st.warning("All trucks are already assigned")
+            num_to_assign = 0
+    
+    with col2:
+        if available_count > 0:
+            if st.button("🎯 Assign Trucks", type="primary"):
+                # Get available trucks
+                all_trucks = [f"{base['entity_prefix']}{str(i+1).zfill(3)}" for i in range(total_trucks)]
+                assigned_trucks = set(st.session_state.entity_assignments.keys())
+                available_trucks = [t for t in all_trucks if t not in assigned_trucks]
+                
+                # Randomly assign trucks
+                trucks_to_assign = np.random.choice(available_trucks, size=num_to_assign, replace=False)
+                
+                for truck in trucks_to_assign:
+                    st.session_state.entity_assignments[truck] = selected_failure_id
+                
+                st.success(f"✅ Assigned {num_to_assign} trucks to {selected_failure_name}")
+                st.rerun()
+        
+        if st.session_state.entity_assignments:
+            if st.button("🗑️ Clear All Assignments"):
+                st.session_state.entity_assignments = {}
+                st.success("✅ Cleared all assignments")
+                st.rerun()
+
+# SIMPLE DATA GENERATION
+
+def generate_simple_baseline_data(timestamps, measure_config):
+    """Generate simple baseline sensor data"""
+    num_points = len(timestamps)
+    normal_low = measure_config['nom_low']
+    normal_high = measure_config['nom_high']
+    normal_mid = (normal_low + normal_high) / 2
+    volatility = measure_config['volatility_pct'] / 100 * normal_mid
+    
+    # Generate normal data with some volatility
+    values = np.random.normal(normal_mid, volatility, num_points)
+    
+    # Clip to reasonable bounds
+    values = np.clip(values, normal_low * 0.9, normal_high * 1.1)
+    
+    return values
+
+def apply_enhanced_failure_pattern(values, timestamps, failure_config, measure_config, truck_index=0):
+    """Apply enhanced two-phase failure pattern with proper timing"""
+    result_values = values.copy()
+    
+    # Calculate random start time for this truck
+    base_start = datetime.fromisoformat(st.session_state.base_config['start_timestamp'])
+    
+    # Random day within range (1-5 days into dataset)
+    start_day = np.random.uniform(1, 3)  # Keep it early in dataset for visibility
+    
+    # Add truck-specific offset to spread failures
+    truck_offset_hours = truck_index * 4  # 4 hours between truck failures
+    truck_offset_hours += np.random.uniform(-1, 1)  # Small random variation
+    
+    warning_start = base_start + timedelta(days=start_day) + timedelta(hours=truck_offset_hours)
+    
+    # Get timing from failure config
+    warning_hours = failure_config['warning_hours']
+    critical_hours = failure_config['critical_hours']
+    
+    # Calculate phase end times
+    warning_end = warning_start + timedelta(hours=warning_hours)
+    failure_time = warning_end + timedelta(hours=critical_hours)
+    
+    # Find indices
+    warning_start_idx = next((i for i, t in enumerate(timestamps) if t >= warning_start), len(timestamps))
+    warning_end_idx = next((i for i, t in enumerate(timestamps) if t >= warning_end), len(timestamps))
+    failure_idx = next((i for i, t in enumerate(timestamps) if t >= failure_time), len(timestamps))
+    
+    # Get baseline values
+    normal_mid = failure_config['normal_mid']
+    warning_pattern = failure_config.get('warning_pattern', 'Stable (Normal)')
+    critical_pattern = failure_config.get('critical_pattern', 'Rapid Higher')
+    
+    # Apply warning phase based on pattern type
+    for i in range(warning_start_idx, warning_end_idx):
+        if i < len(result_values):
+            progress = (i - warning_start_idx) / max(1, warning_end_idx - warning_start_idx)
+            
+            if warning_pattern == "Trend Higher":
+                # Gradual increase
+                trend_strength = failure_config.get('warning_strength', 15) / 100
+                target_value = normal_mid * (1 + trend_strength * progress)
+                noise_factor = 0.8  # Reduced noise to show clear trend
+                
+            elif warning_pattern == "Trend Lower":
+                # Gradual decrease
+                trend_strength = failure_config.get('warning_strength', 15) / 100
+                target_value = normal_mid * (1 - trend_strength * progress)
+                noise_factor = 0.8  # Reduced noise to show clear trend
+                
+            elif warning_pattern == "More Volatile":
+                # No trend change, just increased volatility
+                target_value = normal_mid
+                volatility_increase = failure_config.get('warning_volatility', 2.5)
+                noise_factor = volatility_increase  # Much more noise
+                
+            else:  # Stable (Normal)
+                # No change during warning phase
+                target_value = normal_mid
+                noise_factor = 1.0  # Normal volatility
+            
+            # Add noise
+            base_volatility = measure_config['volatility_pct'] / 100 * normal_mid
+            noise = np.random.normal(0, base_volatility * noise_factor)
+            result_values[i] = target_value + noise
+    
+    # Apply critical phase - more dramatic change
+    warning_end_level = failure_config.get('warning_level', normal_mid)
+    
+    for i in range(warning_end_idx, failure_idx):
+        if i < len(result_values):
+            progress = (i - warning_end_idx) / max(1, failure_idx - warning_end_idx)
+            
+            if critical_pattern == "Rapid Higher":
+                # Rapid increase to critical level
+                critical_level = failure_config.get('critical_level', warning_end_level * 1.4)
+                target_value = warning_end_level + (critical_level - warning_end_level) * progress
+                
+            elif critical_pattern == "Rapid Lower":
+                # Rapid decrease to critical level
+                critical_level = failure_config.get('critical_level', warning_end_level * 0.6)
+                target_value = warning_end_level + (critical_level - warning_end_level) * progress
+                
+            elif critical_pattern == "Extremely Volatile":
+                # Extreme volatility in critical phase
+                target_value = warning_end_level
+                volatility_increase = failure_config.get('critical_volatility', 5.0)
+                noise_factor = volatility_increase * 2  # Even more volatile in critical
+                
+            elif critical_pattern == "Sudden Drop/Spike":
+                # Sudden change at start, then maintain
+                if progress < 0.2:  # First 20% of critical phase
+                    critical_level = failure_config.get('critical_level', warning_end_level * 1.6)
+                    target_value = warning_end_level + (critical_level - warning_end_level) * (progress / 0.2)
+                else:
+                    target_value = failure_config.get('critical_level', warning_end_level * 1.6)
+            else:
+                # Default rapid increase
+                critical_level = failure_config.get('critical_level', warning_end_level * 1.4)
+                target_value = warning_end_level + (critical_level - warning_end_level) * progress
+            
+            # More noise in critical phase
+            base_volatility = measure_config['volatility_pct'] / 100 * normal_mid
+            if critical_pattern == "Extremely Volatile":
+                noise = np.random.normal(0, base_volatility * noise_factor)
+            else:
+                noise = np.random.normal(0, base_volatility * 1.5)
+            result_values[i] = target_value + noise
+    
+    # After failure: no more data
+    for i in range(failure_idx, len(result_values)):
+        result_values[i] = None
+    
+    # Store actual timing for chart display
+    return result_values, {
+        'actual_warning_start': warning_start,
+        'actual_warning_end': warning_end,
+        'actual_failure_time': failure_time
+    }
+
+def generate_timestamps(start_time, freq_minutes, duration_hours):
+    """Generate timestamp array for the dataset"""
+    start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00') if start_time.endswith('Z') else start_time)
+    total_points = int((duration_hours * 60) / freq_minutes) + 1
+    return [start_dt + timedelta(minutes=i * freq_minutes) for i in range(total_points)]
+
+# SIMPLE VISUALIZATION
+
+def generate_simple_chart_data():
+    """Generate chart data with consistent truck indexing"""
+    with st.spinner("Generating failure pattern data..."):
+        st.session_state.chart_data = {}
+        
+        base = st.session_state.base_config
+        timestamps = generate_timestamps(
+            base['start_timestamp'],
+            base['time_interval_minutes'],
+            base['total_time_hours']
+        )
+        
+        for failure in st.session_state.failure_modes:
+            measure = next(
+                (m for m in st.session_state.measures if m['id'] == failure['measure_id']),
+                None
+            )
+            
+            if not measure:
+                continue
+            
+            # Get assigned trucks
+            assigned_trucks = [
+                truck for truck, failure_id in st.session_state.entity_assignments.items()
+                if failure_id == failure['id']
+            ]
+            
+            if not assigned_trucks:
+                continue
+            
+            # Sort trucks to get consistent ordering (SAME as training data)
+            assigned_trucks.sort()
+            
+            chart_data = {
+                'timestamps': timestamps,
+                'failure': failure,
+                'measure': measure,
+                'failure_trucks': {},
+                'normal_trucks': {}
+            }
+            
+            # Generate failure truck data for ALL assigned trucks
+            for truck_index, truck in enumerate(assigned_trucks):
+                np.random.seed(hash(truck) % 2**32)  # SAME seed as training data
+                
+                baseline_values = generate_simple_baseline_data(timestamps, measure)
+                failure_values, timing_info = apply_enhanced_failure_pattern(
+                    baseline_values, timestamps, failure, measure, truck_index  # SAME truck_index
+                )
+                
+                chart_data['failure_trucks'][truck] = {
+                    'values': failure_values,
+                    'timing': timing_info
+                }
+            
+            # Generate normal truck data (first few normal trucks)
+            all_trucks = [f"{base['entity_prefix']}{str(i+1).zfill(3)}" for i in range(base['num_entities'])]
+            normal_trucks = [t for t in all_trucks if t not in st.session_state.entity_assignments]
+            
+            if normal_trucks:
+                normal_trucks.sort()  # Get consistent ordering
+                # Generate data for first 3 normal trucks
+                for normal_truck in normal_trucks[:3]:
+                    np.random.seed(hash(normal_truck) % 2**32)
+                    normal_values = generate_simple_baseline_data(timestamps, measure)
+                    chart_data['normal_trucks'][normal_truck] = normal_values
+            
+            st.session_state.chart_data[failure['id']] = chart_data
+        
+        st.session_state.show_charts = True
+        st.success(f"✅ Generated {len(st.session_state.chart_data)} failure pattern charts!")
+
+def render_smart_charts():
+    """Render charts with smart defaults and actual timing alignment"""
+    st.subheader("📊 Failure Pattern Visualization")
+    
+    for failure_id, chart_data in st.session_state.chart_data.items():
+        failure = chart_data['failure']
+        measure = chart_data['measure']
+        timestamps = chart_data['timestamps']
+        
+        st.markdown(f"### {failure['name']} - {measure['name']}")
+        
+        # Chart controls in sidebar style
+        with st.expander("🎛️ Chart Options", expanded=False):
+            col1, col2 = st.columns(2)
+            
+            with col1:
+                st.write("**Failing Trucks:**")
+                available_failing = list(chart_data['failure_trucks'].keys())
+                # Default to first truck (numerically first)
+                default_failing = [available_failing[0]] if available_failing else []
+                
+                selected_failing = st.multiselect(
+                    "Show failing trucks",
+                    available_failing,
+                    default=default_failing,
+                    key=f"failing_{failure_id}"
+                )
+            
+            with col2:
+                st.write("**Normal Trucks:**")
+                available_normal = list(chart_data['normal_trucks'].keys())
+                # Default to first normal truck
+                default_normal = [available_normal[0]] if available_normal else []
+                
+                selected_normal = st.multiselect(
+                    "Show normal trucks",
+                    available_normal,
+                    default=default_normal,
+                    key=f"normal_{failure_id}"
+                )
+        
+        # Create chart
+        fig = go.Figure()
+        
+        # Add phase backgrounds using actual timing from first selected truck
+        if selected_failing and selected_failing[0] in chart_data['failure_trucks']:
+            first_truck_data = chart_data['failure_trucks'][selected_failing[0]]
+            if 'timing' in first_truck_data:
+                timing = first_truck_data['timing']
+                
+                fig.add_vrect(
+                    x0=timing['actual_warning_start'], 
+                    x1=timing['actual_warning_end'],
+                    fillcolor="yellow", opacity=0.2,
+                    annotation_text=f"Warning ({failure['warning_hours']}h)",
+                    annotation_position="top left"
+                )
+                
+                fig.add_vrect(
+                    x0=timing['actual_warning_end'], 
+                    x1=timing['actual_failure_time'],
+                    fillcolor="red", opacity=0.2,
+                    annotation_text=f"Critical ({failure['critical_hours']}h)",
+                    annotation_position="top right"
+                )
+        
+        # Add failing truck traces
+        colors = ['red', 'darkred', 'crimson', 'firebrick']
+        for i, truck in enumerate(selected_failing):
+            if truck in chart_data['failure_trucks']:
+                truck_data = chart_data['failure_trucks'][truck]
+                values = truck_data['values']
+                
+                valid_indices = [idx for idx, v in enumerate(values) if v is not None]
+                plot_timestamps = [timestamps[idx] for idx in valid_indices]
+                plot_values = [values[idx] for idx in valid_indices]
+                
+                fig.add_trace(go.Scatter(
+                    x=plot_timestamps,
+                    y=plot_values,
+                    mode='lines+markers',
+                    name=f"{truck} (Failing)",
+                    line=dict(color=colors[i % len(colors)], width=2),
+                    marker=dict(size=3)
+                ))
+        
+        # Add normal truck traces
+        colors = ['blue', 'navy', 'royalblue', 'steelblue']
+        for i, truck in enumerate(selected_normal):
+            if truck in chart_data['normal_trucks']:
+                values = chart_data['normal_trucks'][truck]
+                
+                fig.add_trace(go.Scatter(
+                    x=timestamps,
+                    y=values,
+                    mode='lines+markers',
+                    name=f"{truck} (Normal)",
+                    line=dict(color=colors[i % len(colors)], width=2),
+                    marker=dict(size=3)
+                ))
+        
+        # Add reference lines
+        fig.add_hline(y=measure['nom_low'], line_dash="dot", line_color="green", annotation_text="Normal Low")
+        fig.add_hline(y=measure['nom_high'], line_dash="dot", line_color="green", annotation_text="Normal High")
+        
+        fig.update_layout(
+            title=f"{failure['name']} Pattern - {measure['name']}",
+            xaxis_title="Time",
+            yaxis_title=f"{measure['name']} ({measure['unit']})",
+            height=400,
+            showlegend=True
+        )
+        
+        st.plotly_chart(fig, use_container_width=True)
+        
+        # Show pattern details with actual timing info
+        col1, col2, col3, col4 = st.columns(4)
+        
+        with col1:
+            st.metric("Warning Phase", f"{failure['warning_hours']}h")
+        with col2:
+            st.metric("Critical Phase", f"{failure['critical_hours']}h")
+        with col3:
+            total_warning = failure['warning_hours'] + failure['critical_hours']
+            st.metric("Total Warning", f"{total_warning}h")
+        with col4:
+            # Show the two-phase pattern description
+            warning_pattern = failure.get('warning_pattern', 'Unknown')
+            critical_pattern = failure.get('critical_pattern', 'Unknown')
+            
+            # Create a short description
+            if warning_pattern == "Stable (Normal)":
+                warning_desc = "Stable"
+            elif warning_pattern in ["Trend Higher", "Trend Lower"]:
+                strength = failure.get('warning_strength', 0)
+                direction = "↗️" if warning_pattern == "Trend Higher" else "↘️"
+                warning_desc = f"{strength}% {direction}"
+            elif warning_pattern == "More Volatile":
+                volatility = failure.get('warning_volatility', 1)
+                warning_desc = f"{volatility}x volatile"
+            else:
+                warning_desc = warning_pattern
+            
+            if critical_pattern in ["Rapid Higher", "Rapid Lower"]:
+                strength = failure.get('critical_strength', 0)
+                direction = "⬆️" if critical_pattern == "Rapid Higher" else "⬇️"
+                critical_desc = f"{strength}% {direction}"
+            elif critical_pattern == "Extremely Volatile":
+                volatility = failure.get('critical_volatility', 1)
+                critical_desc = f"{volatility}x chaos"
+            elif critical_pattern == "Sudden Drop/Spike":
+                sudden = failure.get('critical_sudden', 0)
+                critical_desc = f"{sudden}% ⚡"
+            else:
+                critical_desc = critical_pattern
+            
+            pattern_summary = f"{warning_desc} → {critical_desc}"
+            st.metric("Pattern", pattern_summary)
+        
+        # Show actual timing for first truck (for debugging/verification)
+        if selected_failing and selected_failing[0] in chart_data['failure_trucks']:
+            first_truck_data = chart_data['failure_trucks'][selected_failing[0]]
+            if 'timing' in first_truck_data:
+                timing = first_truck_data['timing']
+                with st.expander("🕐 Actual Timing Details", expanded=False):
+                    col1, col2, col3 = st.columns(3)
+                    
+                    with col1:
+                        st.write("**Warning Phase:**")
+                        st.write(f"Start: {timing['actual_warning_start'].strftime('%m-%d %H:%M')}")
+                        st.write(f"End: {timing['actual_warning_end'].strftime('%m-%d %H:%M')}")
+                        st.write(f"Pattern: {failure.get('warning_pattern', 'Unknown')}")
+                    
+                    with col2:
+                        st.write("**Critical Phase:**")
+                        st.write(f"Start: {timing['actual_warning_end'].strftime('%m-%d %H:%M')}")
+                        st.write(f"End: {timing['actual_failure_time'].strftime('%m-%d %H:%M')}")
+                        st.write(f"Pattern: {failure.get('critical_pattern', 'Unknown')}")
+                    
+                    with col3:
+                        st.write("**Total Timeline:**")
+                        total_duration = timing['actual_failure_time'] - timing['actual_warning_start']
+                        total_hours = total_duration.total_seconds() / 3600
+                        st.write(f"Duration: {total_hours:.1f} hours")
+                        st.write(f"Truck: {selected_failing[0]}")
+        
+        st.markdown("---")
+
+# SIMPLE CONFIGURATION MANAGEMENT
+
+def save_simple_configuration():
+    """Save configuration to a simple format"""
+    try:
+        config_data = {
+            'name': 'Simple Training Configuration',
+            'description': 'Training data configuration for truck failure prediction',
+            'timestamp': datetime.now().isoformat(),
+            'base_config': st.session_state.base_config.copy(),
+            'measures': [m.copy() for m in st.session_state.measures],
+            'failure_modes': [f.copy() for f in st.session_state.failure_modes],
+            'entity_assignments': st.session_state.entity_assignments.copy()
+        }
+        
+        # Convert to JSON for display/export
+        config_json = json.dumps(config_data, indent=2, default=str)
+        
+        st.session_state.saved_configurations['current'] = config_data
+        
+        return config_json
+    except Exception as e:
+        st.error(f"❌ Error saving configuration: {str(e)}")
+        return None
+
+def load_simple_configuration(config_data):
+    """Load configuration from simple format"""
+    try:
+        st.session_state.base_config = config_data['base_config'].copy()
+        st.session_state.measures = [m.copy() for m in config_data['measures']]
+        st.session_state.failure_modes = [f.copy() for f in config_data['failure_modes']]
+        st.session_state.entity_assignments = config_data['entity_assignments'].copy()
+        
+        # Clear charts to force regeneration
+        st.session_state.chart_data = {}
+        st.session_state.show_charts = False
+        
+        return True
+    except Exception as e:
+        st.error(f"❌ Error loading configuration: {str(e)}")
+        return False
+
+def render_simple_configuration_management():
+    """Simple configuration save/load interface"""
+    st.header("💾 Configuration Management")
+    
+    col1, col2 = st.columns(2)
+    
+    with col1:
+        st.subheader("💾 Export Configuration")
+        
+        if st.button("📋 Generate Configuration", type="primary"):
+            config_json = save_simple_configuration()
+            if config_json:
+                st.success("✅ Configuration generated!")
+                
+                st.download_button(
+                    label="📥 Download JSON Configuration",
+                    data=config_json,
+                    file_name=f"training_config_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json",
+                    mime="application/json"
+                )
+                
+                # Show summary
+                st.write("**Configuration Summary:**")
+                st.write(f"• Sensors: {len(st.session_state.measures)}")
+                st.write(f"• Failure Types: {len(st.session_state.failure_modes)}")
+                st.write(f"• Assigned Trucks: {len(st.session_state.entity_assignments)}")
+                st.write(f"• Total Trucks: {st.session_state.base_config['num_entities']}")
+    
+    with col2:
+        st.subheader("📥 Import Configuration")
+        
+        uploaded_file = st.file_uploader("Choose JSON Configuration File", type="json")
+        
+        if uploaded_file is not None:
+            try:
+                config_data = json.load(uploaded_file)
+                
+                st.write("**Configuration Preview:**")
+                st.write(f"• Name: {config_data.get('name', 'Unknown')}")
+                st.write(f"• Sensors: {len(config_data.get('measures', []))}")
+                st.write(f"• Failure Types: {len(config_data.get('failure_modes', []))}")
+                st.write(f"• Trucks: {config_data.get('base_config', {}).get('num_entities', 0)}")
+                
+                if st.button("📥 Load Configuration", type="primary"):
+                    if load_simple_configuration(config_data):
+                        st.success("✅ Configuration loaded successfully!")
+                        st.rerun()
+                    
+            except json.JSONDecodeError:
+                st.error("❌ Invalid JSON file")
+            except Exception as e:
+                st.error(f"❌ Error reading file: {str(e)}")
+
+# SIMPLE EXPORT FUNCTIONS
+
+def generate_simple_training_data():
+    """Generate training data with perfectly consistent timing and proper labeling"""
+    try:
+        all_data = []
+        
+        base = st.session_state.base_config
+        timestamps = generate_timestamps(
+            base['start_timestamp'],
+            base['time_interval_minutes'],
+            base['total_time_hours']
+        )
+        
+        # Generate data for all trucks
+        all_trucks = [f"{base['entity_prefix']}{str(i+1).zfill(3)}" for i in range(base['num_entities'])]
+        
+        # Pre-calculate all failure timings to ensure consistency
+        failure_timings = {}
+        
+        # Group trucks by failure type and calculate consistent indices
+        trucks_by_failure = {}
+        for truck_id, failure_id in st.session_state.entity_assignments.items():
+            if failure_id not in trucks_by_failure:
+                trucks_by_failure[failure_id] = []
+            trucks_by_failure[failure_id].append(truck_id)
+        
+        # Sort each group to ensure consistent truck indices
+        for failure_id in trucks_by_failure:
+            trucks_by_failure[failure_id].sort()
+        
+        # Pre-calculate failure timings for all trucks
+        for failure_id, truck_list in trucks_by_failure.items():
+            failure_mode = next((f for f in st.session_state.failure_modes if f['id'] == failure_id), None)
+            if failure_mode:
+                affected_measure = next((m for m in st.session_state.measures if m['id'] == failure_mode['measure_id']), None)
+                if affected_measure:
+                    for truck_index, truck_id in enumerate(truck_list):
+                        # Use EXACT same process as chart generation
+                        np.random.seed(hash(truck_id) % 2**32)
+                        
+                        # Generate dummy data just to get timing (we'll regenerate actual data later)
+                        dummy_values = generate_simple_baseline_data(timestamps, affected_measure)
+                        _, timing_info = apply_enhanced_failure_pattern(
+                            dummy_values, timestamps, failure_mode, affected_measure, truck_index
+                        )
+                        
+                        failure_timings[truck_id] = timing_info
+        
+        # Now generate actual data using pre-calculated timings
+        for truck_id in all_trucks:
+            failure_id = st.session_state.entity_assignments.get(truck_id)
+            
+            if failure_id:
+                # Find the failure mode and timing
+                failure_mode = next((f for f in st.session_state.failure_modes if f['id'] == failure_id), None)
+                timing_info = failure_timings.get(truck_id)
+                
+                if failure_mode and timing_info:
+                    truck_index = trucks_by_failure[failure_id].index(truck_id)
+                    
+                    # Generate data with SAME seed as timing calculation
+                    np.random.seed(hash(truck_id) % 2**32)
+                    
+                    # Generate baseline for all measures
+                    truck_data = {}
+                    
+                    for measure in st.session_state.measures:
+                        if measure['id'] == failure_mode['measure_id']:
+                            # This is the failing measure
+                            baseline_values = generate_simple_baseline_data(timestamps, measure)
+                            failure_values, _ = apply_enhanced_failure_pattern(
+                                baseline_values, timestamps, failure_mode, measure, truck_index
+                            )
+                            truck_data[measure['name']] = failure_values
+                        else:
+                            # Normal measures - use separate seed
+                            np.random.seed(hash(truck_id + measure['name']) % 2**32)
+                            truck_data[measure['name']] = generate_simple_baseline_data(timestamps, measure)
+                    
+                    # Create rows with CORRECTED labeling logic
+                    warning_start = timing_info['actual_warning_start']
+                    failure_time = timing_info['actual_failure_time']
+                    
+                    for i, timestamp in enumerate(timestamps):
+                        # Check if we have data (failure trucks stop generating data after failure)
+                        has_data = True
+                        for measure_name, values in truck_data.items():
+                            if i < len(values) and values[i] is None:
+                                has_data = False
+                                break
+                        
+                        if not has_data:
+                            break
+                        
+                        # CORRECTED LABELING LOGIC
+                        # IS_FAILURE = 1 only during warning and critical phases
+                        is_in_failure_period = timestamp >= warning_start
+                        
+                        # Create row with CORRECTED labeling logic
+                        row = {
+                            'TIMESTAMP': timestamp,
+                            'TRUCK_ID': truck_id,
+                            'IS_FAILURE': 1 if is_in_failure_period else 0
+                        }
+                        
+                        # CORRECTED: Show failure type when IS_FAILURE = 1, otherwise NORMAL
+                        if is_in_failure_period:
+                            row['FAILURE_TYPE'] = failure_mode['name']
+                        else:
+                            row['FAILURE_TYPE'] = 'NORMAL'
+                        
+                        # Add measure values
+                        for measure in st.session_state.measures:
+                            if measure['name'] in truck_data and i < len(truck_data[measure['name']]):
+                                value = truck_data[measure['name']][i]
+                                if value is not None:
+                                    row[measure['name']] = value
+                        
+                        # CORRECTED: Calculate time to failure properly
+                        if is_in_failure_period and timestamp < failure_time:
+                            hours_to_failure = (failure_time - timestamp).total_seconds() / 3600
+                            row['TIME_TO_FAILURE'] = max(0, hours_to_failure)
+                        else:
+                            # -1 for normal operation (before warning starts)
+                            row['TIME_TO_FAILURE'] = -1
+                        
+                        all_data.append(row)
+            else:
+                # Normal truck - no failure
+                np.random.seed(hash(truck_id) % 2**32)
+                
+                truck_data = {}
+                for measure in st.session_state.measures:
+                    truck_data[measure['name']] = generate_simple_baseline_data(timestamps, measure)
+                
+                for i, timestamp in enumerate(timestamps):
+                    row = {
+                        'TIMESTAMP': timestamp,
+                        'TRUCK_ID': truck_id,
+                        'FAILURE_TYPE': 'NORMAL',
+                        'IS_FAILURE': 0,
+                        'TIME_TO_FAILURE': -1
+                    }
+                    
+                    # Add measure values
+                    for measure in st.session_state.measures:
+                        if measure['name'] in truck_data and i < len(truck_data[measure['name']]):
+                            row[measure['name']] = truck_data[measure['name']][i]
+                    
+                    all_data.append(row)
+        
+        if all_data:
+            df = pd.DataFrame(all_data)
+            
+            # Sort by timestamp and truck
+            df = df.sort_values(['TIMESTAMP', 'TRUCK_ID'])
+            
+            # Show CORRECTED labeling summary
+            st.info("📋 **CORRECTED Labeling Logic**: FAILURE_TYPE shows 'NORMAL' until warning phase starts (IS_FAILURE = 1), then shows the specific failure type")
+            
+            return df
+        else:
+            return pd.DataFrame()
+            
+    except Exception as e:
+        st.error(f"❌ Error generating training data: {str(e)}")
+        return pd.DataFrame()
+
+def render_simple_export():
+   """Enhanced export interface with fast Snowflake table creation"""
+   st.header("📤 Generate Training Data")
+   st.markdown("Export data for machine learning model training and testing.")
+   
+   # Validation
+   if not st.session_state.measures:
+       st.error("⚠️ Please configure sensors first")
+       return
+   
+   if not st.session_state.failure_modes:
+       st.error("⚠️ Please configure failure patterns first")
+       return
+   
+   if not st.session_state.entity_assignments:
+       st.error("⚠️ Please assign trucks to failure patterns first")
+       return
+   
+   # Show summary
+   col1, col2, col3, col4 = st.columns(4)
+   
+   total_trucks = st.session_state.base_config['num_entities']
+   assigned_trucks = len(st.session_state.entity_assignments)
+   normal_trucks = total_trucks - assigned_trucks
+   
+   with col1:
+       st.metric("Total Trucks", total_trucks)
+   with col2:
+       st.metric("Failing Trucks", assigned_trucks)
+   with col3:
+       st.metric("Normal Trucks", normal_trucks)
+   with col4:
+       failure_rate = (assigned_trucks / total_trucks) * 100 if total_trucks > 0 else 0
+       st.metric("Failure Rate", f"{failure_rate:.1f}%")
+   
+   # Show failure distribution
+   if st.session_state.entity_assignments:
+       st.subheader("Failure Distribution")
+       failure_counts = {}
+       for truck, failure_id in st.session_state.entity_assignments.items():
+           failure_name = next(
+               (f['name'] for f in st.session_state.failure_modes if f['id'] == failure_id),
+               "Unknown"
+           )
+           failure_counts[failure_name] = failure_counts.get(failure_name, 0) + 1
+       
+       for failure_name, count in failure_counts.items():
+           st.write(f"• **{failure_name}**: {count} trucks")
+   
+   # Export options
+   st.subheader("Export Options")
+   
+   col1, col2 = st.columns(2)
+   
+   with col1:
+       st.write("**Dataset Type:**")
+       dataset_type = st.radio(
+           "Choose dataset type",
+           ["Training Dataset (with labels)", "Test Dataset (no labels)", "Both (separate files)"],
+           help="Training includes failure labels, test excludes them for prediction"
+       )
+       
+       st.write("**Export Format:**")
+       export_format = st.radio(
+           "Choose export format",
+           ["CSV File", "Create Snowflake Table", "Both"]
+       )
+   
+   with col2:
+       if export_format in ["Create Snowflake Table", "Both"]:
+           st.write("**Snowflake Table Options:**")
+           table_database = st.text_input("Database", value="HACKATHON")
+           table_schema = st.text_input("Schema", value="TELEMATICS")
+           table_name = st.text_input("Table Name", value="TRAINING_DATA")
+           
+           overwrite_table = st.checkbox("Overwrite if table exists", value=True)
+   
+   # Generate and export
+   st.subheader("Generate Data")
+   
+   if st.button("🔄 Generate Dataset", type="primary"):
+       with st.spinner("Generating training data..."):
+           full_df = generate_simple_training_data()
+           
+           if not full_df.empty:
+               st.success(f"✅ Generated {len(full_df):,} rows of data!")
+               
+               # Show preview
+               st.subheader("Data Preview")
+               st.dataframe(full_df.head(20), use_container_width=True)
+               
+               # Show statistics
+               col1, col2 = st.columns(2)
+               
+               with col1:
+                   st.write("**Dataset Statistics:**")
+                   st.write(f"• Total Rows: {len(full_df):,}")
+                   st.write(f"• Date Range: {full_df['TIMESTAMP'].min()} to {full_df['TIMESTAMP'].max()}")
+                   st.write(f"• Unique Trucks: {full_df['TRUCK_ID'].nunique()}")
+               
+               with col2:
+                   st.write("**Failure Statistics:**")
+                   failure_stats = full_df['FAILURE_TYPE'].value_counts()
+                   for failure_type, count in failure_stats.items():
+                       percentage = (count / len(full_df)) * 100
+                       st.write(f"• {failure_type}: {count:,} rows ({percentage:.1f}%)")
+               
+               # Process datasets based on selection
+               if dataset_type == "Training Dataset (with labels)":
+                   datasets = {"TRAINING": full_df}
+               elif dataset_type == "Test Dataset (no labels)":
+                   # Remove label columns
+                   test_df = full_df.drop(columns=['FAILURE_TYPE', 'IS_FAILURE', 'TIME_TO_FAILURE'], errors='ignore')
+                   datasets = {"TEST": test_df}
+               else:  # Both
+                   test_df = full_df.drop(columns=['FAILURE_TYPE', 'IS_FAILURE', 'TIME_TO_FAILURE'], errors='ignore')
+                   datasets = {"TRAINING": full_df, "TEST": test_df}
+               
+               # Export based on format selection
+               timestamp_str = datetime.now().strftime('%Y%m%d_%H%M%S')
+               
+               if export_format in ["CSV File", "Both"]:
+                   st.subheader("📥 Download Files")
+                   
+                   for dataset_name, df in datasets.items():
+                       col1, col2 = st.columns(2)
+                       
+                       with col1:
+                           csv_data = df.to_csv(index=False)
+                           st.download_button(
+                               label=f"📥 Download {dataset_name.title()} CSV",
+                               data=csv_data,
+                               file_name=f"{dataset_name.lower()}_data_{timestamp_str}.csv",
+                               mime="text/csv"
+                           )
+                       
+                       with col2:
+                           json_data = df.to_json(orient='records', indent=2)
+                           st.download_button(
+                               label=f"📥 Download {dataset_name.title()} JSON",
+                               data=json_data,
+                               file_name=f"{dataset_name.lower()}_data_{timestamp_str}.json",
+                               mime="application/json"
+                           )
+               
+               if export_format in ["Create Snowflake Table", "Both"]:
+                   st.subheader("🏔️ Creating Snowflake Tables")
+                   
+                   # Actually create the tables
+                   try:
+                       import snowflake.snowpark.context
+                       session = snowflake.snowpark.context.get_active_session()
+                       
+                       # Create schema if it doesn't exist
+                       schema_sql = f"CREATE SCHEMA IF NOT EXISTS {table_database}.{table_schema}"
+                       session.sql(schema_sql).collect()
+                       st.info(f"✅ Schema {table_database}.{table_schema} ready")
+                       
+                       for dataset_name, df in datasets.items():
+                           table_full_name = f"{table_database}.{table_schema}.{table_name}_{dataset_name}"
+                           
+                           with st.spinner(f"Creating {dataset_name} table..."):
+                               # Drop table if overwrite is selected
+                               if overwrite_table:
+                                   drop_sql = f"DROP TABLE IF EXISTS {table_full_name}"
+                                   session.sql(drop_sql).collect()
+                                   st.info(f"🗑️ Dropped existing table {table_full_name}")
+                               
+                               # Method 1: Use Snowpark DataFrame (FASTEST)
+                               try:
+                                   # Convert pandas DataFrame to Snowpark DataFrame
+                                   snowpark_df = session.create_dataframe(df)
+                                   
+                                   # Write directly to table
+                                   snowpark_df.write.mode("overwrite").save_as_table(table_full_name)
+                                   
+                                   st.success(f"🚀 Successfully created {table_full_name} using Snowpark DataFrame")
+                                   
+                                   # Verify row count
+                                   count_sql = f"SELECT COUNT(*) as row_count FROM {table_full_name}"
+                                   count_result = session.sql(count_sql).collect()
+                                   actual_count = count_result[0]['ROW_COUNT']
+                                   st.metric(f"{dataset_name} Table Rows", f"{actual_count:,}")
+                                   
+                               except Exception as snowpark_error:
+                                   st.warning(f"Snowpark method failed: {str(snowpark_error)}")
+                                   st.info("Trying alternative bulk insert method...")
+                                   
+                                   # Method 2: Bulk INSERT with VALUES (FAST)
+                                   try:
+                                       # Create table structure first
+                                       col_defs = [
+                                           "TIMESTAMP TIMESTAMP",
+                                           "TRUCK_ID VARCHAR(50)"
+                                       ]
+                                       
+                                       for measure in st.session_state.measures:
+                                           col_defs.append(f"{measure['name']} DOUBLE")
+                                       
+                                       if dataset_name == "TRAINING":
+                                           col_defs.extend([
+                                               "FAILURE_TYPE VARCHAR(100)",
+                                               "IS_FAILURE INTEGER",
+                                               "TIME_TO_FAILURE DOUBLE"
+                                           ])
+                                       
+                                       create_sql = f"""
+                                       CREATE TABLE IF NOT EXISTS {table_full_name} (
+                                           {', '.join(col_defs)}
+                                       )
+                                       """
+                                       session.sql(create_sql).collect()
+                                       st.success(f"✅ Created table structure {table_full_name}")
+                                       
+                                       # Bulk insert in large batches
+                                       batch_size = 5000  # Larger batches
+                                       total_rows = len(df)
+                                       
+                                       progress_bar = st.progress(0)
+                                       status_text = st.empty()
+                                       
+                                       for i in range(0, total_rows, batch_size):
+                                           batch_df = df.iloc[i:i+batch_size]
+                                           
+                                           # Create bulk VALUES clause
+                                           values_list = []
+                                           for _, row in batch_df.iterrows():
+                                               row_values = []
+                                               for col in batch_df.columns:
+                                                   val = row[col]
+                                                   if pd.isna(val) or val is None:
+                                                       row_values.append("NULL")
+                                                   elif col == 'TIMESTAMP':
+                                                       row_values.append(f"TO_TIMESTAMP('{val.strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]}')")
+                                                   elif isinstance(val, str):
+                                                       # Escape single quotes
+                                                       escaped_val = val.replace("'", "''")
+                                                       row_values.append(f"'{escaped_val}'")
+                                                   else:
+                                                       row_values.append(str(val))
+                                               
+                                               values_list.append(f"({', '.join(row_values)})")
+                                           
+                                           # Execute bulk insert
+                                           columns = ', '.join(batch_df.columns)
+                                           values_clause = ',\n    '.join(values_list)
+                                           
+                                           bulk_insert_sql = f"""
+                                           INSERT INTO {table_full_name} ({columns})
+                                           VALUES
+                                               {values_clause}
+                                           """
+                                           
+                                           session.sql(bulk_insert_sql).collect()
+                                           
+                                           # Update progress
+                                           progress = min((i + batch_size) / total_rows, 1.0)
+                                           progress_bar.progress(progress)
+                                           status_text.text(f"Inserted {min(i + batch_size, total_rows):,} / {total_rows:,} rows")
+                                       
+                                       st.success(f"🎉 Successfully bulk inserted {total_rows:,} rows into {table_full_name}")
+                                       
+                                       # Verify row count
+                                       count_sql = f"SELECT COUNT(*) as row_count FROM {table_full_name}"
+                                       count_result = session.sql(count_sql).collect()
+                                       actual_count = count_result[0]['ROW_COUNT']
+                                       st.metric(f"{dataset_name} Table Rows", f"{actual_count:,}")
+                                       
+                                   except Exception as bulk_error:
+                                       st.error(f"❌ Bulk insert failed: {str(bulk_error)}")
+                                       st.info("This dataset is too large for direct insertion. Use CSV export instead.")
+                   
+                   except ImportError:
+                       st.error("❌ Snowflake connection not available. Please ensure you're running in a Snowflake environment.")
+                   except Exception as e:
+                       st.error(f"❌ Error creating Snowflake tables: {str(e)}")
+                       
+                       # Show the SQL that would be used for manual creation
+                       st.subheader("📝 Manual Table Creation SQL")
+                       for dataset_name, df in datasets.items():
+                           table_full_name = f"{table_database}.{table_schema}.{table_name}_{dataset_name}"
+                           
+                           with st.expander(f"SQL for {dataset_name} Table"):
+                               col_defs = ["TIMESTAMP TIMESTAMP", "TRUCK_ID VARCHAR(50)"]
+                               for measure in st.session_state.measures:
+                                   col_defs.append(f"{measure['name']} DOUBLE")
+                               
+                               if dataset_name == "TRAINING":
+                                   col_defs.extend([
+                                       "FAILURE_TYPE VARCHAR(100)",
+                                       "IS_FAILURE INTEGER", 
+                                       "TIME_TO_FAILURE DOUBLE"
+                                   ])
+                               
+                               create_sql = f"""
+-- {dataset_name} Table Creation SQL
+{'DROP TABLE IF EXISTS ' + table_full_name + ';' if overwrite_table else ''}
+
+CREATE TABLE {table_full_name} (
+{chr(10).join('    ' + col + ',' for col in col_defs[:-1])}
+   {col_defs[-1]}
+);
+
+-- Alternative: Load from CSV using Snowflake's COPY command (FASTEST)
+-- PUT file://path/to/{dataset_name.lower()}_data.csv @%{table_full_name};
+-- COPY INTO {table_full_name} FROM @%{table_full_name} FILE_FORMAT = (TYPE = 'CSV' SKIP_HEADER = 1);
+                               """
+                               st.code(create_sql, language="sql")
+           else:
+               st.error("❌ Failed to generate training data")
+
+# SIMPLE MAIN APPLICATION
+
+def main():
+    """Main application - simplified workflow"""
+    
+    # Initialize
+    initialize_session_state()
+    
+    # Page config
+    st.set_page_config(
+        layout="wide", 
+        page_title="Simple Training Data Generator",
+        initial_sidebar_state="expanded"
+    )
+    
+    st.title("🔧 Simple Training Data Generator")
+    st.markdown("Generate clean, predictable training data for truck failure prediction models")
+    
+    # Simple workflow tabs
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        "1️⃣ Basic Setup", 
+        "2️⃣ Sensors", 
+        "3️⃣ Failures", 
+        "4️⃣ Assignments", 
+        "5️⃣ Generate Data"
+    ])
+    
+    with tab1:
+        st.header("1️⃣ Basic Setup")
+        st.markdown("Configure the basic parameters for your training dataset.")
+        
+        col1, col2 = st.columns(2)
+        
+        with col1:
+            st.subheader("Truck Fleet Settings")
+            
+            num_trucks = st.number_input(
+                "Number of Trucks",
+                min_value=10,
+                max_value=1000,
+                value=st.session_state.base_config['num_entities'],
+                help="Total number of trucks to simulate"
+            )
+            
+            entity_prefix = st.text_input(
+                "Truck ID Prefix",
+                value=st.session_state.base_config['entity_prefix'],
+                help="Prefix for truck IDs (e.g., 'TRUCK_' creates TRUCK_001, TRUCK_002...)"
+            )
+        
+        with col2:
+            st.subheader("Data Collection Settings")
+            
+            # Clearer data interval explanation
+            st.write("**Data Point Frequency:**")
+            interval_minutes = st.selectbox(
+                "How often to collect sensor readings",
+                [1, 5, 15, 30, 60],
+                index=1,  # Default to 5 minutes
+                format_func=lambda x: f"Every {x} minute{'s' if x > 1 else ''}"
+            )
+            
+            st.write("**Dataset Duration:**")
+            duration_days = st.selectbox(
+                "Total time period to simulate",
+                [1, 3, 7, 14, 30],
+                index=2,  # Default to 7 days
+                format_func=lambda x: f"{x} day{'s' if x > 1 else ''}"
+            )
+            
+            st.write("**Start Date & Time:**")
+            start_date = st.date_input(
+                "Start Date",
+                value=date(2025, 1, 1)
+            )
+            
+            start_time = st.time_input(
+                "Start Time", 
+                value=time(0, 0)
+            )
+        
+        # Update base config
+        start_datetime = datetime.combine(start_date, start_time)
+        
+        st.session_state.base_config.update({
+            'num_entities': num_trucks,
+            'entity_prefix': entity_prefix,
+            'start_timestamp': start_datetime.isoformat(),
+            'time_interval_minutes': interval_minutes,
+            'total_time_hours': duration_days * 24
+        })
+        
+        # Show clear preview with data granularity explanation
+        st.subheader("Dataset Preview")
+        
+        total_hours = duration_days * 24
+        points_per_hour = 60 // interval_minutes
+        total_points_per_truck = int(total_hours * points_per_hour)
+        total_dataset_points = total_points_per_truck * num_trucks
+        
+        # Create informative metrics
+        col1, col2, col3, col4 = st.columns(4)
+        with col1:
+            st.metric("Total Trucks", f"{num_trucks:,}")
+        with col2:
+            st.metric("Duration", f"{duration_days} day{'s' if duration_days > 1 else ''}")
+        with col3:
+            st.metric("Points per Truck", f"{total_points_per_truck:,}")
+        with col4:
+            st.metric("Total Dataset Size", f"{total_dataset_points:,} rows")
+        
+        # Show data granularity explanation
+        st.info(
+            f"📊 **Data Granularity**: Each truck will have sensor readings collected every "
+            f"{interval_minutes} minute{'s' if interval_minutes > 1 else ''}, "
+            f"resulting in {points_per_hour} data points per hour per truck."
+        )
+        
+        # Show timeline example
+        with st.expander("📅 Timeline Example"):
+            example_times = []
+            current_time = start_datetime
+            for i in range(min(10, total_points_per_truck)):
+                example_times.append(current_time.strftime("%Y-%m-%d %H:%M:%S"))
+                current_time += timedelta(minutes=interval_minutes)
+            
+            st.write("**First 10 data collection times:**")
+            for i, time_str in enumerate(example_times):
+                st.write(f"{i+1:2d}. {time_str}")
+            
+            if total_points_per_truck > 10:
+                st.write(f"... (continuing for {total_points_per_truck - 10:,} more points)")
+        
+        # Show sample truck IDs
+        sample_trucks = [f"{entity_prefix}{str(i+1).zfill(3)}" for i in range(min(5, num_trucks))]
+        st.write("**Sample Truck IDs:**", ", ".join(sample_trucks))
+        
+        # Data size warning
+        if total_dataset_points > 1_000_000:
+            st.warning(
+                f"⚠️ **Large Dataset Warning**: This configuration will generate "
+                f"{total_dataset_points:,} rows of data. Consider reducing the number of trucks, "
+                f"duration, or increasing the data interval for faster processing."
+            )
+        elif total_dataset_points > 100_000:
+            st.info(
+                f"ℹ️ **Medium Dataset**: This will generate {total_dataset_points:,} rows. "
+                f"Processing may take a few minutes."
+            )
+        else:
+            st.success(
+                f"✅ **Optimal Size**: This will generate {total_dataset_points:,} rows - "
+                f"perfect for training and testing."
+            )
+    
+    with tab2:
+        render_simple_measure_configuration()
+    
+    with tab3:
+        render_simple_failure_configuration()
+    
+    with tab4:
+        render_simple_entity_assignment()
+    
+    with tab5:
+        # Split into visualization and export
+        viz_tab, export_tab, config_tab = st.tabs(["📊 Visualize", "📤 Export", "💾 Config"])
+        
+        with viz_tab:
+            st.header("📊 Pattern Visualization")
+            
+            if st.session_state.failure_modes and st.session_state.entity_assignments:
+                if st.button("🔄 Generate Charts", type="primary"):
+                    generate_simple_chart_data()
+                
+                if st.session_state.show_charts:
+                    render_smart_charts()
+            else:
+                st.info("Configure failure patterns and assign trucks first to see visualizations")
+        
+        with export_tab:
+            render_simple_export()
+        
+        with config_tab:
+            render_simple_configuration_management()
+    
+    # Sidebar status
+    with st.sidebar:
+        st.header("📋 Configuration Status")
+        
+        st.subheader("Progress")
+        steps_complete = 0
+        total_steps = 4
+        
+        if st.session_state.base_config['num_entities'] > 0:
+            steps_complete += 1
+            st.success("✅ Basic setup complete")
+        else:
+            st.error("❌ Configure basic setup")
+        
+        if st.session_state.measures:
+            steps_complete += 1
+            st.success(f"✅ {len(st.session_state.measures)} sensors configured")
+        else:
+            st.error("❌ Add sensors")
+        
+        if st.session_state.failure_modes:
+            steps_complete += 1
+            st.success(f"✅ {len(st.session_state.failure_modes)} failure patterns configured")
+        else:
+            st.error("❌ Add failure patterns")
+        
+        if st.session_state.entity_assignments:
+            steps_complete += 1
+            st.success(f"✅ {len(st.session_state.entity_assignments)} trucks assigned")
+        else:
+            st.error("❌ Assign trucks to failures")
+        
+        progress = steps_complete / total_steps
+        st.progress(progress)
+        st.write(f"**Progress:** {steps_complete}/{total_steps} steps complete")
+        
+        if progress == 1.0:
+            st.balloons()
+            st.success("🎉 Ready to generate training data!")
+
+if __name__ == "__main__":
+    main()
